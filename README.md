@@ -181,9 +181,11 @@ docker run -d --name=uc-intg-madvr --network host -v </local/path>:/data -e UC_C
    - **Device Name**: Friendly name for device (e.g., "madVR Envy")
    - Click **Complete Setup**
 
-4. Integration will test connection and create **TWO entities**:
-   - **Remote Control**: `remote.[device_name]` - Full device control
-   - **Media Player**: `media_player.[device_name]_status` - Status display
+4. Integration will test connection and create these entities:
+   - **Remote Control**: `remote.[device_id]` - Full device control
+   - **Media Player**: `media_player.[device_id]` - Status display
+   - **Sensors**: Signal, Outgoing Signal, Aspect Ratio, Masking Ratio, temperatures
+   - **Select**: Aspect ratio mode
 
 ## Using the Integration
 

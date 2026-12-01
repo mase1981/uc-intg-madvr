@@ -13,19 +13,16 @@ import asyncio
 import logging
 import socket
 import time
-from enum import IntEnum, StrEnum
-from asyncio import AbstractEventLoop
-from pyee.asyncio import AsyncIOEventEmitter
+from enum import StrEnum
+from typing import Any
+
+from ucapi_framework import PersistentConnectionDevice
 
 from uc_intg_madvr.config import MadVRConfig
 from uc_intg_madvr.notifications import NotificationProcessor
 from uc_intg_madvr import const
 
 _LOG = logging.getLogger(__name__)
-
-
-class EVENTS(IntEnum):
-    UPDATE = 1
 
 
 class PowerState(StrEnum):
@@ -35,12 +32,12 @@ class PowerState(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
-class MadVRDevice:
+class MadVRDevice(PersistentConnectionDevice):
 
-    def __init__(self, config: MadVRConfig, loop: AbstractEventLoop | None = None):
-        self._loop: AbstractEventLoop = loop or asyncio.get_running_loop()
-        self.events = AsyncIOEventEmitter(self._loop)
+    def __init__(self, config: MadVRConfig, **kwargs: Any):
+        super().__init__(config, **kwargs)
         self._config = config
+        self._connect_lock = asyncio.Lock()
         self._state: PowerState = PowerState.UNKNOWN
         self._signal_info: str = const.SIGNAL_UNKNOWN
         self._notification_processor = NotificationProcessor()
@@ -84,15 +81,35 @@ class MadVRDevice:
 
     @property
     def identifier(self) -> str:
-        return self._config.device_id
+        return self._config.identifier
 
     @property
     def name(self) -> str:
         return self._config.name
 
     @property
+    def address(self) -> str:
+        return self._config.host
+
+    @property
+    def log_id(self) -> str:
+        return f"{self.name} ({self._config.host})"
+
+    @property
+    def is_connected(self) -> bool:
+        return self._listener_connected.is_set()
+
+    @property
     def state(self) -> PowerState:
         return self._state
+
+    @property
+    def outgoing_signal(self) -> str:
+        info = self._outgoing_signal_info
+        if not info:
+            return ""
+        keys = ("resolution", "framerate", "colorspace", "bitdepth", "hdr")
+        return " ".join(str(info[key]) for key in keys if info.get(key))
 
     @property
     def signal_info(self) -> str:
@@ -114,59 +131,30 @@ class MadVRDevice:
     def aspect_ratio_mode(self) -> str:
         return self._aspect_ratio_mode
 
-    async def start(self):
-        """Start all background tasks."""
-        if self._running:
-            return
-        self._running = True
+    async def connect(self) -> bool:
+        async with self._connect_lock:
+            if self._running:
+                await self.trigger_reconnect()
+            else:
+                self._running = True
+                if not self._config.mac_address:
+                    _LOG.info("[%s] No MAC address in config, will fetch when device is online", self.name)
+                else:
+                    _LOG.info("[%s] MAC address loaded from config: %s", self.name, self._config.mac_address)
+                self._reset_backoff()
+                self._create_background_tasks()
+                _LOG.info("[%s] Started push notification listener", self.name)
+        self.push_update()
+        return True
 
-        if not self._config.mac_address:
-            _LOG.info("[%s] No MAC address in config, will fetch when device is online", self.name)
-        else:
-            _LOG.info("[%s] MAC address loaded from config: %s", self.name, self._config.mac_address)
-
-        self._create_background_tasks()
-        _LOG.info("[%s] Started push notification listener", self.name)
-
-    async def stop(self):
-        """Stop all background tasks and close connections."""
-        self._running = False
-
-        await self._cancel_all_tasks()
-        await self._disconnect_listener()
-        await self._disconnect_cmd()
-        _LOG.info("[%s] Stopped", self.name)
-
-    async def suspend(self):
-        """Suspend for UC Remote standby. Cancel tasks, close connections, preserve state."""
-        if self._suspended:
-            return
-        self._suspended = True
-        _LOG.info("[%s] Suspending (UC Remote entering standby)", self.name)
-
-        await self._cancel_all_tasks()
-
-        # Await disconnects (not fire-and-forget) to ensure _listener_connected is cleared
-        await self._disconnect_listener()
-        await self._disconnect_cmd()
-
-        _LOG.info("[%s] Suspended — state preserved as %s", self.name, self._state.value)
-
-    async def resume(self):
-        """Resume after UC Remote wakes from standby. Recreate tasks, reconnect, resync."""
-        if not self._suspended:
-            return
-        if not self._running:
-            _LOG.warning("[%s] Cannot resume — device is stopped", self.name)
-            return
-        self._suspended = False
-        _LOG.info("[%s] Resuming (UC Remote exiting standby)", self.name)
-
-        # Reset backoff for immediate reconnection attempt
-        self._reset_backoff()
-
-        self._create_background_tasks()
-        _LOG.info("[%s] Resumed — background tasks recreated, reconnecting", self.name)
+    async def disconnect(self) -> None:
+        async with self._connect_lock:
+            self._running = False
+            await self._cancel_all_tasks()
+            await self._disconnect_listener()
+            await self._disconnect_cmd()
+            _LOG.info("[%s] Stopped", self.name)
+            await super().disconnect()
 
     # ── Task Lifecycle Helpers ─────────────────────────────────────────
 
@@ -291,7 +279,7 @@ class MadVRDevice:
 
     def set_aspect_ratio_mode(self, mode: str):
         self._aspect_ratio_mode = mode
-        self._emit_select_update()
+        self.push_update()
 
     async def query_on_demand(self):
         """One-shot query for non-pushed data (temperatures). Used in on_demand polling mode."""
@@ -312,25 +300,57 @@ class MadVRDevice:
 
     # ── Listener Connection ─────────────────────────────────────────────
 
-    async def _connect_listener(self) -> bool:
-        """Establish the listener TCP connection with welcome validation."""
+    async def establish_connection(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Open a TCP connection to the Envy and validate its welcome message."""
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(self._config.host, self._config.port),
+            timeout=const.CONNECTION_TIMEOUT,
+        )
         try:
-            _LOG.info("[%s] Connecting listener to %s:%d", self.name, self._config.host, self._config.port)
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self._config.host, self._config.port),
-                timeout=const.CONNECTION_TIMEOUT,
-            )
-
-            # Validate welcome message
             welcome_line = await asyncio.wait_for(reader.readuntil(b'\n'), timeout=const.COMMAND_TIMEOUT)
             welcome = welcome_line.decode().strip('\r\n')
-
             if not welcome.startswith(const.WELCOME_PREFIX):
-                _LOG.error("[%s] Invalid welcome message: %s", self.name, welcome)
-                writer.close()
-                return False
+                raise ConnectionError(f"Invalid welcome message: {welcome}")
+        except BaseException:
+            writer.close()
+            raise
+        return reader, writer
 
-            _LOG.info("[%s] Listener connected: %s", self.name, welcome)
+    async def close_connection(self) -> None:
+        await self._disconnect_listener()
+
+    async def maintain_connection(self) -> None:
+        """Read notification lines until the listener connection is lost."""
+        while self._listener_connected.is_set():
+            reader = self._listener_reader
+            if reader is None:
+                await asyncio.sleep(0.1)
+                return
+
+            try:
+                raw = await reader.readuntil(b'\n')
+            except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError, OSError):
+                _LOG.warning("[%s] Listener connection lost", self.name)
+                await self._disconnect_listener()
+                return
+
+            # Use errors='replace' to handle non-UTF8 bytes from the device gracefully
+            line = raw.decode('utf-8', errors='replace').rstrip('\r\n')
+            if not line:
+                continue
+
+            _LOG.debug("[%s] Notification: %s", self.name, line)
+            notification = self._notification_processor.parse(line)
+            if notification:
+                self._dispatch_notification(notification)
+
+    async def _connect_listener(self) -> bool:
+        """Establish the listener TCP connection."""
+        try:
+            _LOG.info("[%s] Connecting listener to %s:%d", self.name, self._config.host, self._config.port)
+            reader, writer = await self.establish_connection()
+
+            _LOG.info("[%s] Listener connected", self.name)
             self._unreachable_logged = False
             self._listener_reader = reader
             self._listener_writer = writer
@@ -360,36 +380,13 @@ class MadVRDevice:
                 self._listener_reader = None
 
     async def _notification_listener_loop(self):
-        """Read complete lines from the listener connection and dispatch notifications."""
+        """Dispatch notifications whenever the listener connection is up."""
         while self._running:
             try:
-                # Wait for listener connection to be established
                 await self._listener_connected.wait()
                 if not self._running:
                     break
-
-                reader = self._listener_reader
-                if reader is None:
-                    await asyncio.sleep(0.1)
-                    continue
-
-                try:
-                    raw = await reader.readuntil(b'\n')
-                except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError, OSError):
-                    _LOG.warning("[%s] Listener connection lost", self.name)
-                    await self._disconnect_listener()
-                    continue
-
-                # Use errors='replace' to handle non-UTF8 bytes from the device gracefully
-                # rather than raising UnicodeDecodeError which would trigger error recovery
-                line = raw.decode('utf-8', errors='replace').rstrip('\r\n')
-                if not line:
-                    continue
-
-                _LOG.debug("[%s] Notification: %s", self.name, line)
-                notification = self._notification_processor.parse(line)
-                if notification:
-                    self._dispatch_notification(notification)
+                await self.maintain_connection()
 
             except asyncio.CancelledError:
                 break
@@ -420,7 +417,7 @@ class MadVRDevice:
                         self._reset_backoff()
                         # Fetch MAC if needed, then sync state
                         if not self._config.mac_address:
-                            await self._fetch_mac_address()
+                            await self.fetch_mac_address()
                         await self._sync_state_after_reconnect()
                     else:
                         self._advance_backoff()
@@ -454,19 +451,7 @@ class MadVRDevice:
 
         try:
             _LOG.debug("[%s] Opening command connection", self.name)
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self._config.host, self._config.port),
-                timeout=const.CONNECTION_TIMEOUT,
-            )
-
-            # Validate welcome
-            welcome_line = await asyncio.wait_for(reader.readuntil(b'\n'), timeout=const.COMMAND_TIMEOUT)
-            welcome = welcome_line.decode().strip('\r\n')
-
-            if not welcome.startswith(const.WELCOME_PREFIX):
-                _LOG.error("[%s] Command connection: invalid welcome: %s", self.name, welcome)
-                writer.close()
-                return False
+            reader, writer = await self.establish_connection()
 
             self._cmd_reader = reader
             self._cmd_writer = writer
@@ -620,6 +605,7 @@ class MadVRDevice:
         elif ntype == "OutgoingSignalInfo":
             self._outgoing_signal_info = notification
             _LOG.debug("[%s] Stored outgoing signal info", self.name)
+            self.push_update()
         elif ntype == "AspectRatio":
             self._handle_aspect_ratio(notification)
         elif ntype == "MaskingRatio":
@@ -638,22 +624,10 @@ class MadVRDevice:
                       self.name, notification.get("profile_group"), notification.get("profile_id"))
 
     def _handle_incoming_signal(self, notification: dict):
-        from ucapi.sensor import Attributes as SensorAttributes, States as SensorStates
-
         old_state = self._state
         self._state = PowerState.ON
         self._signal_info = notification.get("signal_info", "Signal Active")
-
-        self.events.emit(EVENTS.UPDATE, self.identifier, {
-            "state": self._state,
-            "signal_info": self._signal_info,
-        })
-
-        sensor_id = f"sensor.{self.identifier}.signal"
-        self.events.emit(EVENTS.UPDATE, sensor_id, {
-            SensorAttributes.STATE: SensorStates.ON,
-            SensorAttributes.VALUE: self._signal_info,
-        })
+        self.push_update()
 
         if old_state != PowerState.ON:
             _LOG.info("[%s] State: %s -> ON, Signal: %s", self.name, old_state, self._signal_info)
@@ -664,63 +638,25 @@ class MadVRDevice:
         NoSignal means the device is on but has no input signal — it is not
         entering standby. Only PowerOff/Standby notifications change power state.
         """
-        from ucapi.sensor import Attributes as SensorAttributes, States as SensorStates
-
         old_signal = self._signal_info
         self._signal_info = const.SIGNAL_NO_SIGNAL
-
-        # Update signal info on media player without changing power state
-        self.events.emit(EVENTS.UPDATE, self.identifier, {
-            "signal_info": self._signal_info,
-        })
-
-        # Signal sensor is ON with "No Signal" value — device is reachable, just no input
-        sensor_id = f"sensor.{self.identifier}.signal"
-        self.events.emit(EVENTS.UPDATE, sensor_id, {
-            SensorAttributes.STATE: SensorStates.ON,
-            SensorAttributes.VALUE: self._signal_info,
-        })
+        self.push_update()
 
         if old_signal != self._signal_info:
             _LOG.info("[%s] No signal (power state unchanged: %s)", self.name, self._state)
 
     def _handle_aspect_ratio(self, notification: dict):
-        from ucapi.sensor import Attributes as SensorAttributes, States as SensorStates
-
         self._aspect_ratio = notification.get("display", "Unknown")
-
-        sensor_id = f"sensor.{self.identifier}.aspect_ratio"
-        self.events.emit(EVENTS.UPDATE, sensor_id, {
-            SensorAttributes.STATE: SensorStates.ON,
-            SensorAttributes.VALUE: self._aspect_ratio,
-        })
+        self.push_update()
 
     def _handle_masking_ratio(self, notification: dict):
-        from ucapi.sensor import Attributes as SensorAttributes, States as SensorStates
-
         self._masking_ratio = notification.get("display", "Unknown")
-
-        sensor_id = f"sensor.{self.identifier}.masking_ratio"
-        self.events.emit(EVENTS.UPDATE, sensor_id, {
-            SensorAttributes.STATE: SensorStates.ON,
-            SensorAttributes.VALUE: self._masking_ratio,
-        })
+        self.push_update()
 
     def _handle_temperatures(self, notification: dict):
-        from ucapi.sensor import Attributes as SensorAttributes, States as SensorStates
-
-        self._temperatures = notification.get("temps", [0, 0, 0, 0])
-
-        # Field order per protocol: GPU, HDMI, CPU, Mainboard
-        temp_names = ["gpu", "hdmi", "cpu", "mainboard"]
-        for idx, temp_name in enumerate(temp_names):
-            if idx < len(self._temperatures):
-                sensor_id = f"sensor.{self.identifier}.temp_{temp_name}"
-                self.events.emit(EVENTS.UPDATE, sensor_id, {
-                    SensorAttributes.STATE: SensorStates.ON,
-                    SensorAttributes.VALUE: self._temperatures[idx],
-                    SensorAttributes.UNIT: "°C",
-                })
+        temps = list(notification.get("temps", [0, 0, 0, 0]))
+        self._temperatures = temps + [0] * (4 - len(temps))
+        self.push_update()
 
     def _handle_power_off(self, ntype: str):
         """Handle PowerOff/Standby notification — full connection teardown."""
@@ -744,8 +680,6 @@ class MadVRDevice:
 
     def _teardown_connections(self, new_state: PowerState, signal_info: str | None = None):
         """Close all connections, clear state, mark entities unavailable."""
-        from ucapi.sensor import Attributes as SensorAttributes, States as SensorStates
-
         old_state = self._state
         self._state = new_state
         if signal_info is not None:
@@ -773,25 +707,7 @@ class MadVRDevice:
             self._cmd_writer = None
             self._cmd_reader = None
 
-        # Emit power state change
-        self.events.emit(EVENTS.UPDATE, self.identifier, {
-            "state": self._state,
-            "signal_info": self._signal_info,
-        })
-
-        # Mark all sensors unavailable
-        sensor_ids = [
-            f"sensor.{self.identifier}.signal",
-            f"sensor.{self.identifier}.aspect_ratio",
-            f"sensor.{self.identifier}.masking_ratio",
-        ]
-        temp_names = ["gpu", "hdmi", "cpu", "mainboard"]
-        sensor_ids.extend(f"sensor.{self.identifier}.temp_{n}" for n in temp_names)
-
-        for sid in sensor_ids:
-            self.events.emit(EVENTS.UPDATE, sid, {
-                SensorAttributes.STATE: SensorStates.UNAVAILABLE,
-            })
+        self.push_update()
 
         _LOG.info("[%s] State: %s -> %s, connections torn down", self.name, old_state, new_state)
 
@@ -968,28 +884,14 @@ class MadVRDevice:
             self._state = PowerState.ON
             if self._signal_info in const.STALE_SIGNALS:
                 self._signal_info = const.SIGNAL_NO_SIGNAL
-            self.events.emit(EVENTS.UPDATE, self.identifier, {
-                "state": self._state,
-                "signal_info": self._signal_info,
-            })
+            self.push_update()
             _LOG.info("[%s] State: %s -> ON (connected after sync)", self.name, old_state)
         elif not any_query_succeeded:
             _LOG.warning("[%s] Sync queries all failed — device may be shutting down", self.name)
 
-    # ── Select Entity Helper ────────────────────────────────────────────
-
-    def _emit_select_update(self):
-        from ucapi.select import Attributes as SelectAttributes, States as SelectStates
-
-        select_id = f"select.{self.identifier}.aspect_ratio_mode"
-        self.events.emit(EVENTS.UPDATE, select_id, {
-            SelectAttributes.STATE: SelectStates.ON,
-            SelectAttributes.CURRENT_OPTION: self._aspect_ratio_mode,
-        })
-
     # ── MAC Address ─────────────────────────────────────────────────────
 
-    async def _fetch_mac_address(self):
+    async def fetch_mac_address(self):
         _LOG.info("[%s] Fetching MAC address...", self.name)
         try:
             result = await self._send_cmd(const.CMD_GET_MAC_ADDRESS)
@@ -999,7 +901,7 @@ class MadVRDevice:
                     parts = response_data.split()
                     if len(parts) >= 2:
                         mac_address = parts[1]
-                        self._config.set_mac_address(mac_address)
+                        self.update_config(mac_address=mac_address)
                         _LOG.info("[%s] MAC address stored: %s", self.name, mac_address)
                         return
                 _LOG.warning("[%s] Could not parse MAC address from response", self.name)
@@ -1012,9 +914,8 @@ class MadVRDevice:
 
     async def _wol_and_wait(self):
         """Background task: send WOL, update title, wait for device to come online."""
-        self.events.emit(EVENTS.UPDATE, self.identifier, {
-            "signal_info": "Waking up...",
-        })
+        self._signal_info = "Waking up..."
+        self.push_update()
 
         result = await self._wake_on_lan()
         if result["success"]:
@@ -1022,9 +923,8 @@ class MadVRDevice:
             self._reconnect_event.set()
         else:
             _LOG.warning("[%s] WOL failed: %s — ping task will keep trying", self.name, result.get("error"))
-            self.events.emit(EVENTS.UPDATE, self.identifier, {
-                "signal_info": const.SIGNAL_STANDBY if self._state == PowerState.STANDBY else const.SIGNAL_POWERED_OFF,
-            })
+            self._signal_info = const.SIGNAL_STANDBY if self._state == PowerState.STANDBY else const.SIGNAL_POWERED_OFF
+            self.push_update()
 
     def _send_wol_packet(self, magic_packet: bytes):
         """Send a single WOL magic packet via UDP broadcast."""

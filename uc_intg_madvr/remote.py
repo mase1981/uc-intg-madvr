@@ -10,23 +10,25 @@ import logging
 from typing import Any
 
 from ucapi import StatusCodes
-from ucapi.remote import Remote, Attributes, Commands, Features, States
+from ucapi.remote import Attributes, Commands, Features, States
 from ucapi.ui import EntityCommand, Size, UiPage, create_ui_text
 
+from ucapi_framework import RemoteEntity
+
 from uc_intg_madvr.config import MadVRConfig
-from uc_intg_madvr.device import MadVRDevice
+from uc_intg_madvr.device import MadVRDevice, PowerState
 from uc_intg_madvr import const
 
 _LOG = logging.getLogger(__name__)
 
 
-class MadVRRemote(Remote):
+class MadVRRemote(RemoteEntity):
 
     def __init__(self, config: MadVRConfig, device: MadVRDevice):
         self._config = config
         self._device = device
 
-        entity_id = f"remote.{config.device_id}"
+        entity_id = f"remote.{config.identifier}"
 
         # Define simple commands for custom button mapping
         simple_commands = self._get_simple_commands()
@@ -40,8 +42,17 @@ class MadVRRemote(Remote):
             ui_pages=self._create_ui_pages(),
             cmd_handler=self.command_handler,
         )
+        self.subscribe_to_device(device)
 
-        _LOG.info(f"Created remote entity: {entity_id} with {len(simple_commands)} simple commands")
+    async def sync_state(self) -> None:
+        state = self._device.state
+        if state == PowerState.ON:
+            remote_state = States.ON
+        elif state in (PowerState.OFF, PowerState.STANDBY):
+            remote_state = States.OFF
+        else:
+            remote_state = States.UNKNOWN
+        self.update({Attributes.STATE: remote_state})
 
     def _get_simple_commands(self) -> list[str]:
         """Return list of simple commands for custom button mapping."""
@@ -49,7 +60,7 @@ class MadVRRemote(Remote):
         return list(self._get_command_map().keys())
 
     async def command_handler(
-        self, entity: Remote, cmd_id: str, params: dict[str, Any] | None = None
+        self, entity: Any, cmd_id: str, params: dict[str, Any] | None = None
     ) -> StatusCodes:
         _LOG.info(f"Remote command: {cmd_id}, params: {params}")
 
@@ -359,3 +370,7 @@ class MadVRRemote(Remote):
             create_ui_text("Refresh Lic", 0, 2, size=Size(2, 1), cmd=EntityCommand("send_cmd", {"command": const.CMD_REFRESH_LICENSE})),
         ]
         return UiPage(page_id="utility", name="Utility", grid=Size(4, 6), items=items)
+
+
+def create_remote(config: MadVRConfig, device: MadVRDevice) -> list[MadVRRemote]:
+    return [MadVRRemote(config, device)]

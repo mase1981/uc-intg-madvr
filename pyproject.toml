@@ -32,7 +32,8 @@ classifiers = [
 ]
 
 dependencies = [
-    "ucapi>=0.5.2",
+    "ucapi-framework>=1.10.0",
+    "ucapi>=0.8.0",
 ]
 dynamic = ["version"]
 
@@ -54,3 +55,6 @@ version = {attr = "uc_intg_madvr.__version__"}
 
 [tool.setuptools.package-data]
 "uc_intg_madvr" = ["*.json"]
+
+[project.scripts]
+uc-intg-madvr = "uc_intg_madvr:main"

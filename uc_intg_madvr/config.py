@@ -1,154 +1,85 @@
-"""
-Configuration management for madVR Envy integration.
-
-:copyright: (c) 2025 by Meir Miyara
-:license: MPL-2.0, see LICENSE for more details.
-"""
+"""Configuration for the madVR Envy integration."""
 
 import json
 import logging
 import os
+import tempfile
+from dataclasses import dataclass
 from typing import Any
+
+from ucapi_framework import BaseConfigManager
 
 from uc_intg_madvr import const
 
 _LOG = logging.getLogger(__name__)
 
+_CONFIG_FILENAME = "config.json"
+_LEGACY_FILENAME = "madvr_config.json"
 
+
+@dataclass
 class MadVRConfig:
-    """Configuration manager for madVR Envy integration."""
+    identifier: str = ""
+    name: str = "madVR Envy"
+    host: str = ""
+    port: int = const.DEFAULT_PORT
+    mac_address: str = ""
+    polling_mode: str = "enabled"
+    polling_interval: int = const.DEFAULT_POLL_INTERVAL
 
-    def __init__(self, config_dir: str = None, persist: bool = True):
-        """Initialize configuration manager.
 
-        :param persist: False keeps the configuration in memory only (setup connection test).
-        """
-        if config_dir is None:
-            config_dir = os.getenv("UC_CONFIG_HOME") or os.getenv("HOME") or "./"
+class MadVRConfigManager(BaseConfigManager[MadVRConfig]):
+    def deserialize_device(self, data: Any) -> MadVRConfig | None:
+        if not isinstance(data, dict) or not data.get("identifier"):
+            return None
+        return self.deserialize_device_auto(data, MadVRConfig)
 
-        self._config_dir = config_dir
-        self._config_file = os.path.join(config_dir, "madvr_config.json")
-        self._persist = persist
-        self._config: dict[str, Any] = {}
-        if persist:
-            self._load_config()
 
-    def _load_config(self) -> None:
-        """Load configuration from disk."""
-        try:
-            if os.path.exists(self._config_file):
-                with open(self._config_file, "r", encoding="utf-8") as f:
-                    self._config = json.load(f)
-                _LOG.info("Configuration loaded from %s", self._config_file)
-            else:
-                _LOG.info("No configuration file found, using defaults")
-                self._config = {}
-        except Exception as e:
-            _LOG.error("Failed to load configuration: %s", e)
-            self._config = {}
+def migrate_legacy_config(config_dir: str, legacy_dirs: tuple[str, ...] = ()) -> bool:
+    """Convert the pre-framework madvr_config.json into the framework config.json."""
+    new_path = os.path.join(config_dir, _CONFIG_FILENAME)
+    if os.path.exists(new_path):
+        return False
+    legacy_path = next(
+        (
+            os.path.join(directory, _LEGACY_FILENAME)
+            for directory in (config_dir, *legacy_dirs)
+            if directory and os.path.exists(os.path.join(directory, _LEGACY_FILENAME))
+        ),
+        None,
+    )
+    if legacy_path is None:
+        return False
 
-    def reload_from_disk(self) -> None:
-        """Reload configuration from disk (critical for reboot survival)."""
-        _LOG.info("Reloading configuration from disk")
-        self._load_config()
+    try:
+        with open(legacy_path, "r", encoding="utf-8") as file:
+            old = json.load(file)
+    except (OSError, ValueError) as err:
+        _LOG.error("Cannot read legacy configuration: %s", err)
+        return False
+    if not isinstance(old, dict) or not old.get("host"):
+        return False
 
-    def _save_config(self) -> None:
-        """Save configuration to disk."""
-        if not self._persist:
-            return
-        try:
-            os.makedirs(self._config_dir, exist_ok=True)
-            with open(self._config_file, "w", encoding="utf-8") as f:
-                json.dump(self._config, f, indent=2)
-            _LOG.info("Configuration saved to %s", self._config_file)
-        except Exception as e:
-            _LOG.error("Failed to save configuration: %s", e)
+    host = str(old["host"])
+    device = {
+        "identifier": str(old.get("device_id") or host.replace(".", "_")),
+        "name": old.get("name") or "madVR Envy",
+        "host": host,
+        "port": old.get("port") or const.DEFAULT_PORT,
+        "mac_address": old.get("mac_address") or "",
+        "polling_mode": old.get("polling_mode") or "enabled",
+        "polling_interval": old.get("polling_interval") or const.DEFAULT_POLL_INTERVAL,
+    }
+    try:
+        os.makedirs(config_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=config_dir, suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump([device], file, ensure_ascii=False)
+        os.replace(tmp_path, new_path)
+        os.replace(legacy_path, f"{legacy_path}.bak")
+    except OSError as err:
+        _LOG.error("Cannot migrate configuration file: %s", err)
+        return False
 
-    def is_configured(self) -> bool:
-        """Check if integration is configured."""
-        return bool(self._config.get("host"))
-
-    def set_config(self, host: str, port: int = None, name: str = None) -> None:
-        """Set and save configuration, preserving polling and MAC fields."""
-        if port is None:
-            port = const.DEFAULT_PORT
-        if name is None:
-            name = "madVR Envy"
-
-        # The device ID names the entities. It is kept when the IP address changes, so
-        # activities and button mappings keep working. Configs from before it existed
-        # used the IP address, so that is what it starts as.
-        device_id = self._config.get("device_id") or (self._config.get("host") or host).replace(".", "_")
-        self._config = {
-            "device_id": device_id,
-            "host": host,
-            "port": port,
-            "name": name,
-            "mac_address": self._config.get("mac_address"),
-            "polling_mode": self._config.get("polling_mode", "enabled"),
-            "polling_interval": self._config.get("polling_interval", const.DEFAULT_POLL_INTERVAL),
-        }
-        self._save_config()
-        _LOG.info("Configuration updated: %s:%d", host, port)
-
-    def set_polling_config(self, mode: str, interval: int) -> None:
-        """Set polling configuration."""
-        if mode not in ("enabled", "on_demand", "disabled"):
-            _LOG.warning("Invalid polling mode '%s', defaulting to 'enabled'", mode)
-            mode = "enabled"
-        if interval < const.MIN_POLL_INTERVAL:
-            interval = const.MIN_POLL_INTERVAL
-        self._config["polling_mode"] = mode
-        self._config["polling_interval"] = interval
-        self._save_config()
-        _LOG.info("Polling config updated: mode=%s, interval=%ds", mode, interval)
-
-    @property
-    def host(self) -> str | None:
-        """Get configured host."""
-        return self._config.get("host")
-
-    @property
-    def device_id(self) -> str:
-        """Get the device ID used in entity IDs (stays the same when the IP address changes)."""
-        return self._config.get("device_id") or (self._config.get("host") or "").replace(".", "_")
-
-    @property
-    def port(self) -> int:
-        """Get configured port."""
-        return self._config.get("port", const.DEFAULT_PORT)
-
-    @property
-    def name(self) -> str:
-        """Get device name."""
-        return self._config.get("name", "madVR Envy")
-
-    @property
-    def mac_address(self) -> str | None:
-        """Get stored MAC address."""
-        return self._config.get("mac_address")
-
-    @property
-    def polling_mode(self) -> str:
-        """Get polling mode (enabled, on_demand, disabled). Defaults to enabled for migration."""
-        return self._config.get("polling_mode", "enabled")
-
-    @property
-    def polling_interval(self) -> int:
-        """Get polling interval in seconds. Defaults to 60 for migration."""
-        return self._config.get("polling_interval", const.DEFAULT_POLL_INTERVAL)
-
-    def set_mac_address(self, mac_address: str) -> None:
-        """Store MAC address."""
-        self._config["mac_address"] = mac_address
-        self._save_config()
-
-    def clear(self) -> None:
-        """Clear configuration."""
-        self._config = {}
-        if os.path.exists(self._config_file):
-            try:
-                os.remove(self._config_file)
-                _LOG.info("Configuration file removed")
-            except Exception as e:
-                _LOG.error("Failed to remove configuration file: %s", e)
+    _LOG.info("Migrated legacy configuration for %s", host)
+    return True

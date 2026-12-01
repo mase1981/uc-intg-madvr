@@ -1,2 +1,2 @@
-ucapi>=0.5.2
-certifi
+ucapi-framework>=1.10.0
+ucapi>=0.8.0

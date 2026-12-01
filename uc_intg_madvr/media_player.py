@@ -1,75 +1,69 @@
-"""
-Media Player entity for madVR Envy.
-
-:copyright: (c) 2025 by Meir Miyara
-:license: MPL-2.0, see LICENSE for more details.
-"""
+"""Status display media player for the madVR Envy."""
 
 import logging
 from typing import Any
 
 from ucapi import StatusCodes
-from ucapi.media_player import Attributes, Commands, DeviceClasses, Features, MediaPlayer, States
+from ucapi.media_player import Attributes, Commands, DeviceClasses, Features, States
+from ucapi_framework import MediaPlayerEntity
 
-from uc_intg_madvr.config import MadVRConfig
-from uc_intg_madvr.device import MadVRDevice
 from uc_intg_madvr import const
+from uc_intg_madvr.config import MadVRConfig
+from uc_intg_madvr.device import MadVRDevice, PowerState
 
 _LOG = logging.getLogger(__name__)
 
+_STATE_MAP = {
+    PowerState.ON: States.ON,
+    PowerState.STANDBY: States.OFF,
+    PowerState.OFF: States.OFF,
+    PowerState.UNKNOWN: States.UNKNOWN,
+}
 
-class MadVRMediaPlayer(MediaPlayer):
+
+class MadVRMediaPlayer(MediaPlayerEntity):
 
     def __init__(self, config: MadVRConfig, device: MadVRDevice):
-        self._config = config
         self._device = device
-
-        entity_id = f"media_player.{config.device_id}"
-
-        features = [Features.ON_OFF]
-
-        attributes = {
-            Attributes.STATE: States.UNKNOWN,
-            Attributes.MEDIA_TITLE: "Initializing...",
-            Attributes.MEDIA_ARTIST: "",
-            Attributes.MEDIA_ALBUM: "",
-        }
-
         super().__init__(
-            identifier=entity_id,
-            name=f"{config.name} Status",
-            features=features,
-            attributes=attributes,
+            f"media_player.{config.identifier}",
+            f"{config.name} Status",
+            [Features.ON_OFF],
+            {
+                Attributes.STATE: States.UNAVAILABLE,
+                Attributes.MEDIA_TITLE: "Initializing...",
+                Attributes.MEDIA_ARTIST: "",
+                Attributes.MEDIA_ALBUM: "",
+            },
             device_class=DeviceClasses.RECEIVER,
             cmd_handler=self.command_handler,
         )
+        self.subscribe_to_device(device)
 
-        _LOG.info(f"Created status display entity: {entity_id} (device_class=RECEIVER)")
+    async def sync_state(self) -> None:
+        self.update({
+            Attributes.STATE: _STATE_MAP.get(self._device.state, States.UNKNOWN),
+            Attributes.MEDIA_TITLE: self._device.signal_info,
+        })
 
     async def command_handler(
-        self, entity: MediaPlayer, cmd_id: str, params: dict[str, Any] | None
+        self, entity: Any, cmd_id: str, params: dict[str, Any] | None
     ) -> StatusCodes:
-        _LOG.info(f"Media player command: {cmd_id}")
-
+        _LOG.info("Media player command: %s", cmd_id)
         try:
             if cmd_id == Commands.ON:
-                # send_command handles WOL in the background and returns immediately
                 result = await self._device.send_command(const.CMD_STANDBY, power_intent="on")
-                return StatusCodes.OK if result["success"] else StatusCodes.SERVER_ERROR
-
             elif cmd_id == Commands.OFF:
-                # Use Standby instead of PowerOff for faster wake-up recovery.
-                # PowerOff requires WOL + full boot; Standby wakes instantly via IR/WOL.
-                # send_command handles all state guards (already-off short-circuit, Standby
-                # toggle prevention, reactive recovery for stale state).
-                # Full PowerOff is available via the Power UI page or 'Power Off' simple command.
+                # Standby wakes faster than PowerOff; full PowerOff is on the remote's Power page.
                 result = await self._device.send_command(const.CMD_STANDBY, power_intent="off")
-                return StatusCodes.OK if result["success"] else StatusCodes.SERVER_ERROR
-            
             else:
-                _LOG.debug(f"Ignoring unsupported command: {cmd_id}")
+                _LOG.debug("Ignoring unsupported command: %s", cmd_id)
                 return StatusCodes.OK
-
-        except Exception as e:
-            _LOG.error(f"Command failed: {e}")
+            return StatusCodes.OK if result["success"] else StatusCodes.SERVER_ERROR
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            _LOG.error("Command failed: %s", err)
             return StatusCodes.SERVER_ERROR
+
+
+def create_media_player(config: MadVRConfig, device: MadVRDevice) -> list[MadVRMediaPlayer]:
+    return [MadVRMediaPlayer(config, device)]
